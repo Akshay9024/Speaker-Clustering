@@ -17,6 +17,7 @@
     file: null, source: "upload", mode: "upload", previewUrl: null, duration: null,
     ready: false, serviceStatus: "connecting", busy: false, jobId: null, pendingMic: false, recording: false,
     stopping: false, recorder: null, stream: null, discardRecording: false,
+    micWaitCancel: null, micPreview: "idle",
     audioContext: null, meterFrame: null, recordTimer: null, elapsedTimer: null,
     captureVersion: 0, maxBytes: 450 * 1024 * 1024, maxDuration: 3600,
   };
@@ -24,6 +25,11 @@
   const UPLOAD_IDLE_MS = 2 * 60 * 1000;
   const STATUS_MAX_RETRIES = 3;
   const STATUS_RETRY_DELAY_MS = 1000;
+  const MIC_READY_WAIT_MS = 3000;
+  const MIC_INTERRUPTED = "Recording was interrupted because the microphone became unavailable. "
+    + "End any calls, close other apps using the microphone, then record again or upload a voice note.";
+  const MIC_UNREADABLE = "This microphone recording could not be read. "
+    + "End any calls, close other apps using the microphone, then record again or upload a voice note.";
   let activeRequest = null;
 
   function clock(seconds) {
@@ -57,20 +63,23 @@
     const tooLong = state.maxDuration > 0 && Number.isFinite(state.duration)
       && state.duration > state.maxDuration;
     const tooLarge = state.file && state.file.size > state.maxBytes;
+    const uncheckedMic = state.source === "microphone" && state.micPreview !== "ready";
     ui.uploadTab.disabled = locked;
     ui.recordTab.disabled = locked;
     ui.dropZone.disabled = locked;
     ui.fileInput.disabled = locked;
     ui.removeFile.disabled = locked;
-    ui.analyse.disabled = locked || !state.file || !state.ready || tooLong || tooLarge;
+    ui.analyse.disabled = locked || !state.file || !state.ready || tooLong || tooLarge || uncheckedMic;
     ui.analyseText.textContent = state.busy ? "Analysing audio…"
-      : state.jobId ? "Check analysis status" : "Estimate speakers";
+      : state.jobId ? "Check analysis status"
+        : state.file && state.source === "microphone" && state.micPreview === "checking"
+          ? "Checking recording…" : "Estimate speakers";
     ui.recordButton.disabled = state.busy || state.pendingMic || state.stopping;
     ui.cancelRecording.hidden = !state.pendingMic && !state.recording;
     if (state.recording) {
       ui.recordButtonText.textContent = "Stop recording";
     } else if (state.pendingMic) {
-      ui.recordButtonText.textContent = "Waiting for permission…";
+      ui.recordButtonText.textContent = state.stream ? "Waiting for microphone…" : "Waiting for permission…";
     } else if (state.stopping) {
       ui.recordButtonText.textContent = "Saving recording…";
     } else {
@@ -80,7 +89,9 @@
     if (state.busy) {
       ui.actionHint.textContent = "Your audio is being analysed. Longer recordings take more time.";
     } else if (state.pendingMic) {
-      ui.actionHint.textContent = "Allow microphone access in your browser, or cancel to use a file.";
+      ui.actionHint.textContent = state.stream
+        ? "Waiting for your microphone. End any calls or close other apps using it."
+        : "Allow microphone access in your browser, or cancel to use a file.";
     } else if (state.recording || state.stopping) {
       ui.actionHint.textContent = "Stop recording to preview and analyse your audio.";
     } else if (!state.ready) {
@@ -91,6 +102,10 @@
           : "Connect to the analysis service to continue.";
     } else if (tooLong || tooLarge) {
       ui.actionHint.textContent = "Choose a shorter or smaller recording within the server limits.";
+    } else if (state.file && uncheckedMic) {
+      ui.actionHint.textContent = state.micPreview === "checking"
+        ? "Checking your recording. Tap Play if it does not load, or record a fresh take."
+        : "Record a fresh take or upload a voice note to continue.";
     } else if (state.file) {
       ui.actionHint.textContent = "Listen to your clip, then estimate the speaker count.";
     } else {
@@ -128,6 +143,7 @@
     state.previewUrl = null;
     state.duration = null;
     state.jobId = null;
+    state.micPreview = "idle";
     ui.fileInput.value = "";
     ui.preview.hidden = true;
     ui.previewHint.hidden = true;
@@ -150,12 +166,19 @@
     clearNotice();
     state.file = file;
     state.source = source;
+    state.micPreview = source === "microphone" ? "checking" : "idle";
     state.duration = recordedDuration;
     state.previewUrl = URL.createObjectURL(file);
     ui.fileName.textContent = file.name;
     ui.fileName.title = file.name;
+    ui.audioPreview.preload = source === "microphone" ? "auto" : "metadata";
     ui.audioPreview.src = state.previewUrl;
+    ui.audioPreview.load();
     ui.preview.hidden = false;
+    if (source === "microphone") {
+      ui.previewHint.textContent = "Checking your recording. Tap Play if it does not load, or record a fresh take.";
+      ui.previewHint.hidden = false;
+    }
     updateFileMeta();
     resetResult();
     updateControls();
@@ -431,7 +454,8 @@
   async function analyse(resume = false) {
     if (state.busy || state.pendingMic || state.recording || state.stopping) return;
     if (state.jobId) resume = true;
-    if (!resume && (!state.file || !state.ready)) return;
+    if (!resume && (!state.file || !state.ready
+      || (state.source === "microphone" && state.micPreview !== "ready"))) return;
     if (resume && !state.jobId) return;
     ui.audioPreview.pause();
     startProcessing();
@@ -490,10 +514,49 @@
     }
   }
 
+  function waitForMicrophone(stream) {
+    const tracks = stream.getAudioTracks();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const finish = (error = null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        tracks.forEach((track) => {
+          track.removeEventListener("unmute", check);
+          track.removeEventListener("ended", check);
+        });
+        if (state.micWaitCancel === cancel) state.micWaitCancel = null;
+        if (error) reject(error); else resolve();
+      };
+      const check = () => {
+        if (!tracks.length || tracks.some((track) => track.readyState !== "live" || !track.enabled)) {
+          finish(new DOMException("Microphone unavailable", "NotReadableError"));
+        } else if (tracks.every((track) => !track.muted)) {
+          finish();
+        }
+      };
+      const cancel = () => finish(new DOMException("Recording cancelled", "AbortError"));
+      state.micWaitCancel = cancel;
+      tracks.forEach((track) => {
+        track.addEventListener("unmute", check);
+        track.addEventListener("ended", check);
+      });
+      timer = setTimeout(() => finish(new DOMException("Microphone unavailable", "NotReadableError")), MIC_READY_WAIT_MS);
+      check();
+    });
+  }
+
   function releaseMicrophone() {
     clearInterval(state.recordTimer);
     cancelAnimationFrame(state.meterFrame);
-    if (state.stream) state.stream.getTracks().forEach((track) => track.stop());
+    if (state.micWaitCancel) state.micWaitCancel();
+    if (state.stream) state.stream.getTracks().forEach((track) => {
+      track.onmute = null;
+      track.onended = null;
+      track.stop();
+    });
     state.stream = null;
     if (state.audioContext) state.audioContext.close().catch(() => {});
     state.audioContext = null;
@@ -510,11 +573,10 @@
   function stopRecording(discard = false) {
     if (state.pendingMic) {
       state.captureVersion += 1;
-      state.pendingMic = false;
-      updateControls();
+      releaseMicrophone();
       return;
     }
-    state.discardRecording = discard;
+    state.discardRecording = state.discardRecording || discard;
     if (state.recorder && state.recorder.state !== "inactive") {
       state.stopping = true;
       state.recording = false;
@@ -525,7 +587,7 @@
   }
 
   async function startRecording() {
-    if (state.busy || state.stopping) return;
+    if (state.busy || state.stopping || state.pendingMic) return;
     if (state.recording) return stopRecording();
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
       showNotice(!window.isSecureContext
@@ -547,6 +609,10 @@
         return;
       }
       state.stream = stream;
+      updateControls();
+      await waitForMicrophone(stream);
+      if (version !== state.captureVersion) return;
+      const tracks = stream.getAudioTracks();
       const mime = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"]
         .find((type) => MediaRecorder.isTypeSupported(type));
       const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
@@ -564,6 +630,7 @@
       ui.recordingLabel.textContent = "RECORDING IN PROGRESS";
       ui.micHelp.textContent = "Recording from your microphone. Stop when your conversation is ready.";
       recorder.ondataavailable = (event) => {
+        if (version !== state.captureVersion || state.recorder !== recorder) return;
         if (event.data.size) {
           chunks.push(event.data);
           bytes += event.data.size;
@@ -574,29 +641,51 @@
         }
       };
       recorder.onerror = () => {
+        if (version !== state.captureVersion || state.recorder !== recorder) return;
         recordingError = true;
         showNotice("The microphone stopped unexpectedly. Check the device and try recording again.");
         stopRecording(true);
         if (recorder.state === "inactive") releaseMicrophone();
       };
       recorder.onstop = () => {
+        if (version !== state.captureVersion || state.recorder !== recorder) return;
         const duration = (performance.now() - started) / 1000;
-        const discard = state.discardRecording || recordingError;
+        const interrupted = tracks.some((track) => track.muted || !track.enabled || track.readyState !== "live");
+        const discard = state.discardRecording || recordingError || interrupted;
+        if (interrupted && !state.discardRecording) showNotice(MIC_INTERRUPTED);
         const type = recorder.mimeType || chunks[0]?.type || "audio/webm";
         releaseMicrophone();
-        ui.micHelp.textContent = "Preview your recording below, or record a fresh take.";
+        ui.micHelp.textContent = discard
+          ? "Record a fresh take when your microphone is available, or upload a voice note."
+          : "Preview your recording below, or record a fresh take.";
         if (!discard) {
           const blob = new Blob(chunks, { type });
+          if (!blob.size) {
+            showNotice("No audio was saved. End any calls, then record again or upload a voice note.");
+            return;
+          }
           const extension = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
           const name = "recording-" + new Date().toISOString().replace(/[:.]/g, "-") + "." + extension;
           selectFile(new File([blob], name, { type }), "microphone", duration);
         }
       };
-      stream.getAudioTracks().forEach((track) => {
-        track.onended = () => { if (state.recording) stopRecording(); };
+      const interrupted = () => {
+        if (version !== state.captureVersion || state.recorder !== recorder
+          || (!state.recording && !state.stopping)) return;
+        recordingError = true;
+        showNotice(MIC_INTERRUPTED);
+        stopRecording(true);
+      };
+      tracks.forEach((track) => {
+        track.onmute = interrupted;
+        track.onended = interrupted;
       });
       recorder.start(1000);
       state.recordTimer = setInterval(() => {
+        if (tracks.some((track) => track.muted || !track.enabled || track.readyState !== "live")) {
+          interrupted();
+          return;
+        }
         const duration = (performance.now() - started) / 1000;
         ui.recordTime.textContent = clock(duration);
         if (state.maxDuration && duration >= state.maxDuration - .25) {
@@ -623,7 +712,7 @@
       const messages = {
         NotAllowedError: "Microphone access was denied. Allow it in your browser’s site settings, or upload an audio file.",
         NotFoundError: "No microphone was found. Connect one, or upload an audio file.",
-        NotReadableError: "The microphone is unavailable. Close other apps using it and try again.",
+        NotReadableError: "The microphone is unavailable. End any calls, close other apps using it, then try again or upload a voice note.",
         SecurityError: "This browser blocked microphone access. Use HTTPS or localhost, or upload a file.",
       };
       showNotice(messages[error.name] || "Recording could not start. Check your microphone and try again.");
@@ -661,9 +750,33 @@
   });
   window.addEventListener("dragover", (event) => event.preventDefault());
   window.addEventListener("drop", (event) => event.preventDefault());
+  function rejectMicrophonePreview() {
+    state.micPreview = "error";
+    ui.previewHint.textContent = "This recording is unusable. Record a fresh take or upload a voice note.";
+    ui.previewHint.hidden = false;
+    showNotice(MIC_UNREADABLE);
+    updateControls();
+  }
+
+  function confirmMicrophonePreview() {
+    if (!state.file || state.source !== "microphone" || state.micPreview !== "checking"
+      || ui.audioPreview.currentSrc !== state.previewUrl
+      || ui.audioPreview.readyState < 2 || ui.audioPreview.error) return;
+    state.micPreview = "ready";
+    ui.previewHint.hidden = true;
+    updateControls();
+  }
+
+  ["loadeddata", "canplay", "playing"].forEach((name) => {
+    ui.audioPreview.addEventListener(name, confirmMicrophonePreview);
+  });
   ui.audioPreview.addEventListener("loadedmetadata", () => {
     if (!state.file) return;
-    if (Number.isFinite(ui.audioPreview.duration)) state.duration = ui.audioPreview.duration;
+    // Recorder containers may omit duration; readable audio data validates the take.
+    if (Number.isFinite(ui.audioPreview.duration)
+      && (state.source !== "microphone" || ui.audioPreview.duration > 0)) {
+      state.duration = ui.audioPreview.duration;
+    }
     updateFileMeta();
     updateControls();
     if (state.maxDuration && state.duration > state.maxDuration) {
@@ -672,7 +785,11 @@
     }
   });
   ui.audioPreview.addEventListener("error", () => {
-    if (!state.file) return;
+    if (!state.file || !ui.audioPreview.error) return;
+    if (state.source === "microphone") {
+      rejectMicrophonePreview();
+      return;
+    }
     ui.previewHint.textContent = "Your browser cannot preview this format. The server can still try to analyse it.";
     ui.previewHint.hidden = false;
   });
