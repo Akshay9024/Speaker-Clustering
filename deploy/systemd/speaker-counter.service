@@ -1,0 +1,29 @@
+# Managed by Speaker Counter deployment; render with deploy/install_services.py.
+[Unit]
+Description=Speaker Counter GPU application
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@@PROJECT@@
+Environment="CONDA_DEFAULT_ENV=speaker"
+Environment=@@CONDA_PREFIX_ENV@@
+Environment=@@PATH_ENV@@
+Environment="PYTHONUNBUFFERED=1"
+Environment="PYTHONDONTWRITEBYTECODE=1"
+EnvironmentFile=@@ENVIRONMENT_FILE@@
+UnsetEnvironment=HF_TOKEN
+ExecStartPre=@@PYTHON@@ -B -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 'CUDA unavailable; waiting for GPU readiness')"
+ExecStart=@@PYTHON@@ -B -u -m app.serve --workers ${SPK_WEB_WORKERS} --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=15
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=90
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=speaker-counter
+
+[Install]
+WantedBy=default.target
