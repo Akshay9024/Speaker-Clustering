@@ -84,6 +84,10 @@ class ServiceSetupTests(unittest.TestCase):
         self.assertIn(str(self.deployment.ngrok_config), tunnel["Service"]["ExecStart"])
         self.assertEqual(tunnel["Unit"]["After"], setup.UNITS[0])
         self.assertNotIn("HF_TOKEN_PATH", self.units[setup.UNITS[1]])
+        for unit in (app, tunnel):
+            self.assertEqual(unit["Service"]["WorkingDirectory"], str(self.project))
+            self.assertTrue(unit["Service"]["WorkingDirectory"].startswith("/"))
+        self.assertEqual(app["Service"]["EnvironmentFile"], str(self.deployment.environment_file))
 
     def test_unit_rendering_quotes_paths_and_escapes_systemd_specifiers(self) -> None:
         deployment = replace(self.deployment, project=self.root / 'project with $cash and %n "quotes"')
@@ -91,10 +95,49 @@ class ServiceSetupTests(unittest.TestCase):
         self.assertIn('$cash', rendered)
         self.assertNotIn('$$cash', rendered)  # WorkingDirectory has no environment expansion.
         self.assertIn("%%n", rendered)
-        self.assertIn('\\"quotes\\"', rendered)
+        self.assertIn("WorkingDirectory=" + str(deployment.project).replace("%", "%%") + "\n", rendered)
         self.assertEqual(setup.unit_quote("$PATH", command=True), '"$$PATH"')
         with self.assertRaises(setup.SetupError):
             setup.unit_quote("a\nExecStart=/unwanted")
+        with self.assertRaises(setup.SetupError):
+            setup.unit_path("relative/path")
+
+    def test_gpu_server_paths_are_rendered_as_absolute_scalar_directives(self) -> None:
+        deployment = replace(self.deployment, project=Path("/DATA/mtp2026/Clustering"), home=Path("/home/pm_students"))
+        for name, content in setup.render_units(deployment, self.templates).items():
+            self.assertIn("WorkingDirectory=/DATA/mtp2026/Clustering\n", content)
+            self.assertNotIn('WorkingDirectory="', content)
+            if name == setup.UNITS[0]:
+                self.assertIn("EnvironmentFile=/home/pm_students/.config/speaker-counter/environment\n", content)
+                self.assertNotIn('EnvironmentFile="', content)
+
+    def test_existing_hf_env_file_is_read_without_execution_or_modification(self) -> None:
+        token = "hf_test_only_existing_file"
+        credential_file = self.project / "speaker.env"
+        marker = self.root / "must-not-exist"
+        credential_file.write_text(f"# existing file\ntouch {marker}\nexport HF_TOKEN='{token}' # comment\nHF_HOME='/private/model cache'\nUNRELATED_SETTING=keep\n")
+        original = credential_file.read_bytes()
+        source = setup.read_hf_environment(credential_file)
+        self.assertEqual(source["HF_TOKEN"], token)
+        self.assertEqual(source["HF_HOME"], "/private/model cache")
+        self.assertNotIn("UNRELATED_SETTING", source)
+        values = setup.initial_environment(self.deployment, source, True)
+        setup.write_files(self.deployment, self.units, values, True, False, token=source["HF_TOKEN"])
+        self.assertEqual(self.deployment.token_file.read_text().strip(), token)
+        self.assertEqual(credential_file.read_bytes(), original)
+        self.assertFalse(marker.exists())
+        self.assertNotIn(token, self.deployment.environment_file.read_text())
+
+    def test_hf_env_parse_errors_never_include_credential_values(self) -> None:
+        credential_file = self.project / "speaker.env"
+        token = "hf_test_only_secret"
+        for content in (f'export HF_TOKEN="{token}', f"HF_TOKEN=$({token} command)", "HF_TOKEN=${TOKEN}", "NO_TOKEN=value"):
+            credential_file.write_text(content)
+            with self.assertRaises(setup.SetupError) as error:
+                setup.read_hf_environment(credential_file)
+            self.assertNotIn(token, str(error.exception))
+        credential_file.write_text(f'HUGGING_FACE_HUB_TOKEN = "{token}"\n')
+        self.assertEqual(setup.read_hf_environment(credential_file)["HF_TOKEN"], token)
 
     def test_all_positive_worker_counts_and_no_accuracy_knob_changes(self) -> None:
         for workers in (1, 2, 3, 8):
@@ -260,6 +303,16 @@ class ServiceSetupTests(unittest.TestCase):
             env=environment, capture_output=True, text=True, timeout=15, check=False,
         )
         self.assertEqual(result.returncode, 0, "The installed Hub library could not read the private test token file")
+
+    def test_native_systemd_verification_when_available(self) -> None:
+        if sys.platform != "linux" or setup.shutil.which("systemd-analyze") is None:
+            self.skipTest("Native systemd verification runs on the Linux GPU host")
+        setup.write_files(self.deployment, self.units, self.values, False, False)
+        result = subprocess.run(
+            ["systemd-analyze", "--user", "verify", *[str(self.deployment.unit_dir / name) for name in setup.UNITS]],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

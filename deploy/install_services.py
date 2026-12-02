@@ -100,6 +100,54 @@ def unit_quote(value: str, command: bool = False) -> str:
     return '"' + value + '"'
 
 
+def unit_path(value: str) -> str:
+    """Encode scalar path directives, whose quotes are literal on older systemd."""
+    if not Path(value).is_absolute() or value != value.strip() or value.endswith("\\"):
+        raise SetupError("Service directory/file paths must be absolute and have no trailing whitespace or backslash")
+    if any(character in value for character in ("\n", "\r", "\0")):
+        raise SetupError("Service paths must fit on one line")
+    return value.replace("%", "%%")
+
+
+def read_hf_environment(path: Path) -> dict[str, str]:
+    """Read supported Hugging Face assignments without sourcing or changing a file."""
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise SetupError("Could not read the supplied Hugging Face environment file") from exc
+    allowed = {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HOME", "HF_HUB_CACHE", "HF_TOKEN_PATH"}
+    values: dict[str, str] = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"^export\s+", "", line)
+        name, separator, assignment = line.partition("=")
+        key = name.strip()
+        if key not in allowed:
+            continue
+        if not separator:
+            raise SetupError("Use a literal KEY=value assignment for Hugging Face credentials")
+        try:
+            parts = shlex.split(assignment, comments=True)
+        except ValueError as exc:
+            raise SetupError("Malformed Hugging Face assignment; credential contents were not printed") from exc
+        if len(parts) != 1:
+            raise SetupError("Use a single literal KEY=value assignment for Hugging Face credentials")
+        value = parts[0]
+        if any(c in value for c in ("\n", "\r", "\0")):
+            raise SetupError("Invalid Hugging Face assignment")
+        if value.startswith("$") or any(marker in value for marker in ("$(", "${", "`")):
+            raise SetupError("Shell expansion is not supported in the Hugging Face environment file")
+        values[key] = value
+    token = (values.get("HF_TOKEN") or values.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not token:
+        raise SetupError("The supplied environment file must define HF_TOKEN or HUGGING_FACE_HUB_TOKEN")
+    values.pop("HUGGING_FACE_HUB_TOKEN", None)
+    values["HF_TOKEN"] = token
+    return values
+
+
 def environment_text(values: Mapping[str, str]) -> str:
     """Encode simple EnvironmentFile assignments without shell interpolation."""
     lines = ["# Private Speaker Counter service settings; keep outside the repository."]
@@ -163,7 +211,10 @@ def render_units(deployment: Deployment, template_dir: Path) -> dict[str, str]:
     for name in UNITS:
         content = (template_dir / name).read_text()
         for key, value in tokens.items():
-            content = content.replace("@@" + key + "@@", unit_quote(value, command=key in {"PYTHON", "NGROK", "NGROK_CONFIG", "POLICY"}))
+            encoded = unit_path(value) if key in {"PROJECT", "ENVIRONMENT_FILE"} else unit_quote(
+                value, command=key in {"PYTHON", "NGROK", "NGROK_CONFIG", "POLICY"}
+            )
+            content = content.replace("@@" + key + "@@", encoded)
         if re.search(r"@@[A-Z_]+@@", content):
             raise SetupError("Unresolved service template token")
         rendered[name] = content
@@ -281,7 +332,10 @@ def check_unit_conflicts(deployment: Deployment, units: Mapping[str, str], repla
                 raise SetupError(f"Existing service differs: {name}; only managed files may be replaced with --replace")
 
 
-def write_files(deployment: Deployment, units: Mapping[str, str], values: Mapping[str, str], capture: bool, replace: bool) -> None:
+def write_files(
+    deployment: Deployment, units: Mapping[str, str], values: Mapping[str, str],
+    capture: bool, replace: bool, token: str | None = None,
+) -> None:
     """Install reviewed files without starting, enabling or stopping any service."""
     check_unit_conflicts(deployment, units, replace)
     if deployment.config_dir.resolve().is_relative_to(deployment.project.resolve()):
@@ -293,7 +347,7 @@ def write_files(deployment: Deployment, units: Mapping[str, str], values: Mappin
     if capture:
         if values.get("HF_TOKEN_PATH") != str(deployment.token_file):
             raise SetupError("The private model token path must match the service environment")
-        capture_token(deployment.token_file, os.environ.get("HF_TOKEN", ""))
+        capture_token(deployment.token_file, os.environ.get("HF_TOKEN", "") if token is None else token)
     if not deployment.environment_file.exists():
         descriptor = os.open(deployment.environment_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as output:
@@ -394,7 +448,9 @@ def main() -> None:
     action.add_argument("--install", action="store_true")
     parser.add_argument("--workers", type=positive, default=3)
     parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--capture-hf-token", action="store_true")
+    credentials = parser.add_mutually_exclusive_group()
+    credentials.add_argument("--capture-hf-token", action="store_true")
+    credentials.add_argument("--hf-env-file", type=Path, help="Read an existing HF_TOKEN assignment without sourcing or modifying the file")
     parser.add_argument("--replace", action="store_true", help="Replace differing managed unit files only; preserve existing environment")
     args = parser.parse_args()
     try:
@@ -408,10 +464,17 @@ def main() -> None:
         if args.state_dir is not None and existing and args.state_dir.expanduser().resolve() != state:
             raise SetupError("Existing service environment selects another state directory; it was preserved")
         deployment = Deployment(project, home, prefix, Path(sys.executable), prefix / "bin/ngrok", state, args.workers)
-        values = existing or initial_environment(deployment, os.environ, args.capture_hf_token)
+        source = dict(os.environ)
+        if args.hf_env_file is not None:
+            credential_file = args.hf_env_file.expanduser()
+            if not credential_file.is_absolute():
+                credential_file = project / credential_file
+            source.update(read_hf_environment(credential_file))
+        capture = args.capture_hf_token or args.hf_env_file is not None
+        values = existing or initial_environment(deployment, source, capture)
         if not Path(values.get("SPK_STATE_DIR", str(state))).is_absolute():
             raise SetupError("SPK_STATE_DIR must be an absolute persistent local path")
-        if args.capture_hf_token and existing and existing.get("HF_TOKEN_PATH") != str(deployment.token_file):
+        if capture and existing and existing.get("HF_TOKEN_PATH") != str(deployment.token_file):
             raise SetupError("Existing service environment was preserved; configure its HF_TOKEN_PATH explicitly before capturing a token")
         if positive(values.get("SPK_WEB_WORKERS", str(args.workers))) < 1 or values.get("SPK_CLUSTER_BATCH_SIZE", "1") != "1":
             raise SetupError("Use a positive worker count and the validated clustering batch size 1")
@@ -420,10 +483,12 @@ def main() -> None:
         print(f"Project: {project}\nSpeaker Python: {deployment.python}\nPersistent state: {state}")
         print(f"Web workers: {values.get('SPK_WEB_WORKERS', '3')}; upload limit: {values.get('SPK_MAX_UPLOAD_MB', '450')} MiB; clustering batch: 1")
         print("HF_TOKEN in current shell:", "yes (capture is optional and explicit)" if os.environ.get("HF_TOKEN") else "no")
+        if args.hf_env_file is not None:
+            print("Hugging Face credential source: supplied environment file (contents hidden; original file unchanged)")
         print("Existing service environment:", "preserved" if existing else "not installed")
         preflight(deployment, units, values)
         if args.install:
-            write_files(deployment, units, values, args.capture_hf_token, args.replace)
+            write_files(deployment, units, values, capture, args.replace, token=source.get("HF_TOKEN"))
             if command_result(["systemctl", "--user", "daemon-reload"]).returncode:
                 raise SetupError("Files were installed, but user systemd reload failed; no services were enabled or started")
             print("Installed both user units. No services were enabled or started. Existing ngrok credentials were unchanged.")
