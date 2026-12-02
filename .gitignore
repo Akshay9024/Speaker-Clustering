@@ -16,6 +16,7 @@ work_r6_hop50
 .conda/
 results_r6
 upgradeReports
+premprum.md
 
 # Jupyter / notebooks
 .ipynb_checkpoints/
@@ -33,6 +34,7 @@ design2.md
 Thumbs.db
 
 # Logs and temp files
+/.speaker-state/
 *.log
 results_meet
 results_e1

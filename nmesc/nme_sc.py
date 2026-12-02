@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import logging
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 import torch
@@ -11,6 +13,8 @@ from scipy.sparse.csgraph import connected_components
 
 from .config import ClusteringConfig
 from .embedding import resolve_device
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -68,7 +72,74 @@ def _trivial(n: int, mean_cosine: float, shortcut: bool) -> NmeScResult:
     )
 
 
-def estimate(embeddings: np.ndarray, cfg: ClusteringConfig, progress=None) -> NmeScResult:
+def _batch_eigenvalues(order: torch.Tensor, candidates: np.ndarray, cfg: ClusteringConfig, dtype: torch.dtype) -> torch.Tensor:
+    """Build the same full Laplacian for each candidate and solve a bounded batch."""
+    n = order.shape[0]
+    binary = torch.zeros((n, n), dtype=dtype, device=order.device)
+    matrices: list[torch.Tensor] = []
+    for p in candidates:
+        binary.zero_()
+        binary.scatter_(1, order[:, : int(p)], 1.0)
+        matrices.append(_laplacian(0.5 * (binary + binary.T), cfg.laplacian))
+    if len(matrices) == 1:
+        return torch.linalg.eigvalsh(matrices[0]).unsqueeze(0)
+    return torch.linalg.eigvalsh(torch.stack(matrices))
+
+
+def _batched_sweep(
+    order: torch.Tensor, grid: np.ndarray, cfg: ClusteringConfig, dtype: torch.dtype,
+    progress: Callable[[int, int], None] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate every candidate in order with an explicit matrix-memory budget."""
+    n = order.shape[0]
+    item_bytes = torch.empty((), dtype=dtype).element_size()
+    # Bound matrix construction conservatively; solver workspace is separately subject to OOM fallback.
+    per_matrix = 5 * n * n * item_bytes
+    batch_size = min(cfg.eigen_batch_size, max(1, cfg.eigen_batch_memory_mb * 1024 * 1024 // max(1, per_matrix)))
+    r_values = np.empty(len(grid), dtype=np.float64)
+    g_values = np.empty(len(grid), dtype=np.float64)
+    max_gap_values = np.empty(len(grid), dtype=np.float64)
+    k_values = np.empty(len(grid), dtype=np.int64)
+    gap_cap = min(cfg.k_max, n - 1)
+    offset = 0
+    while offset < len(grid):
+        count = min(batch_size, len(grid) - offset)
+        retry = False
+        try:
+            spectra = _batch_eigenvalues(order, grid[offset : offset + count], cfg, dtype)
+        except torch.cuda.OutOfMemoryError:
+            if count <= 1:
+                raise
+            batch_size = max(1, count // 2)
+            _LOG.warning("Eigenvalue batch exhausted CUDA memory; retrying the same candidates with batch size %d", batch_size)
+            retry = True
+        if retry:
+            # Leave the exception scope before releasing its tensor allocations.
+            torch.cuda.empty_cache()
+            continue
+        for local in range(count):
+            i = offset + local
+            eigenvalues = spectra[local]
+            # Retain the original scalar arithmetic, full candidate set and tie order.
+            gaps = (eigenvalues[1:] - eigenvalues[:-1])[:gap_cap]
+            best = int(torch.argmax(gaps))
+            max_gap = float(gaps[best])
+            g = max_gap / (float(eigenvalues[-1]) + cfg.eps)
+            max_gap_values[i] = max_gap
+            g_values[i] = g
+            r_values[i] = float(grid[i]) / (g + cfg.eps)
+            k_values[i] = best + 1
+            if progress is not None:
+                progress(i + 1, len(grid))
+        del spectra, eigenvalues
+        offset += count
+    return r_values, g_values, max_gap_values, k_values
+
+
+def estimate(
+    embeddings: np.ndarray, cfg: ClusteringConfig, progress: Callable[[int, int], None] | None = None
+) -> NmeScResult:
+    """Estimate speakers with the original search or an explicitly selected batched search."""
     n = int(embeddings.shape[0])
     if n == 0:
         return _trivial(0, float("nan"), False)
@@ -100,20 +171,23 @@ def estimate(embeddings: np.ndarray, cfg: ClusteringConfig, progress=None) -> Nm
     max_gap_values = np.empty(len(grid), dtype=np.float64)
     k_values = np.empty(len(grid), dtype=np.int64)
 
-    for i, p in enumerate(grid):
-        binary.zero_()
-        binary.scatter_(1, order[:, : int(p)], 1.0)
-        eigenvalues = torch.linalg.eigvalsh(_laplacian(0.5 * (binary + binary.T), cfg.laplacian))
-        gaps = (eigenvalues[1:] - eigenvalues[:-1])[:gap_cap]
-        best = int(torch.argmax(gaps))
-        max_gap = float(gaps[best])
-        g = max_gap / (float(eigenvalues[-1]) + cfg.eps)
-        max_gap_values[i] = max_gap
-        g_values[i] = g
-        r_values[i] = float(p) / (g + cfg.eps)
-        k_values[i] = best + 1
-        if progress is not None:
-            progress(i + 1, len(grid))
+    if cfg.eigen_batch_size > 1:
+        r_values, g_values, max_gap_values, k_values = _batched_sweep(order, grid, cfg, dtype, progress)
+    else:
+        for i, p in enumerate(grid):
+            binary.zero_()
+            binary.scatter_(1, order[:, : int(p)], 1.0)
+            eigenvalues = torch.linalg.eigvalsh(_laplacian(0.5 * (binary + binary.T), cfg.laplacian))
+            gaps = (eigenvalues[1:] - eigenvalues[:-1])[:gap_cap]
+            best = int(torch.argmax(gaps))
+            max_gap = float(gaps[best])
+            g = max_gap / (float(eigenvalues[-1]) + cfg.eps)
+            max_gap_values[i] = max_gap
+            g_values[i] = g
+            r_values[i] = float(p) / (g + cfg.eps)
+            k_values[i] = best + 1
+            if progress is not None:
+                progress(i + 1, len(grid))
 
     best_p = int(grid[int(np.argmin(r_values))])
     binary.zero_()

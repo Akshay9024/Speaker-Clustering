@@ -7,7 +7,8 @@ import math
 import shutil
 import subprocess
 import tempfile
-from dataclasses import replace
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypedDict
 
@@ -39,6 +40,21 @@ class InvalidAudio(ValueError):
     """The file does not contain a readable, nonempty audio stream."""
 
 
+@dataclass(frozen=True)
+class PreparedAudio:
+    """Model-free decode output that may be prepared while another job uses CUDA."""
+
+    source: Path
+    decoded: Path
+    duration: float
+    decode_sec: float
+
+    def cleanup(self) -> None:
+        """Remove only a conversion owned by this prepared recording."""
+        if self.decoded != self.source:
+            shutil.rmtree(self.decoded.parent)
+
+
 def ffmpeg_executable() -> str | None:
     """Find system FFmpeg or the executable bundled by the pinned wheel."""
     executable = shutil.which("ffmpeg")
@@ -64,12 +80,18 @@ class SpeakerCounter:
         device: str | None = None,
         max_duration_sec: float = 3600.0,
         decode_timeout_sec: float = 120.0,
+        eigen_batch_size: int | None = None,
     ) -> None:
         if not math.isfinite(max_duration_sec) or max_duration_sec < 0:
             raise ValueError("max_duration_sec must be finite and nonnegative")
         if not math.isfinite(decode_timeout_sec) or decode_timeout_sec <= 0:
             raise ValueError("decode_timeout_sec must be finite and positive")
         self.cfg = load_config(config_path)
+        if eigen_batch_size is not None:
+            if eigen_batch_size < 1:
+                raise ValueError("eigen_batch_size must be positive")
+            self.cfg.clustering = replace(self.cfg.clustering, eigen_batch_size=eigen_batch_size)
+        self.last_timings: dict[str, float] = {}
         self.device = resolve_device(device or "cuda")
         self.max_duration_sec = max_duration_sec
         self.decode_timeout_sec = decode_timeout_sec
@@ -99,12 +121,34 @@ class SpeakerCounter:
 
     def count(self, wav_path: str | Path) -> CountResult:
         """Return the speaker estimate and measured durations for one audio file."""
+        prepared = self.prepare(wav_path)
+        try:
+            return self.count_prepared(prepared)
+        finally:
+            prepared.cleanup()
+
+    def prepare(self, wav_path: str | Path, decode_dir: Path | None = None) -> PreparedAudio:
+        """Decode and validate without accessing either model or a CUDA context."""
+        started = time.perf_counter()
         source = Path(wav_path)
-        decoded = self._ensure_decodable(source)
+        decoded = self._ensure_decodable(source) if decode_dir is None else self._ensure_decodable(source, directory=decode_dir)
         try:
             duration = audio.probe_duration(decoded)
             self._check_duration(duration)
-            intervals = self.vad.intervals(decoded)
+            return PreparedAudio(source, decoded, duration, time.perf_counter() - started)
+        except BaseException:
+            if decoded != source:
+                shutil.rmtree(decoded.parent)
+            raise
+
+    def count_prepared(self, prepared: PreparedAudio) -> CountResult:
+        """Run the original VAD, embedding and full clustering search on prepared audio."""
+        started = time.perf_counter()
+        timings = {"decode_sec": prepared.decode_sec}
+        try:
+            stage_started = time.perf_counter()
+            intervals = self.vad.intervals(prepared.decoded)
+            timings["vad_sec"] = time.perf_counter() - stage_started
             segments = segment_intervals(intervals, self.cfg.segmentation)
             speech_sec = float(sum(e - s for s, e in intervals))
             if not segments:
@@ -112,31 +156,36 @@ class SpeakerCounter:
                     "num_speakers": 0,
                     "num_segments": 0,
                     "speech_sec": speech_sec,
-                    "duration_sec": float(duration),
+                    "duration_sec": float(prepared.duration),
                     "device": self.device,
                 }
 
-            waveform = audio.load_mono(decoded, self.cfg.embedding.sample_rate)
+            stage_started = time.perf_counter()
+            waveform = audio.load_mono(prepared.decoded, self.cfg.embedding.sample_rate)
             embeddings = self.embedder.encode(waveform, segments, self.cfg.segmentation.window_sec)
+            timings["embedding_sec"] = time.perf_counter() - stage_started
             # Short uploads may have fewer windows than the configured pruning floor.
             clustering = replace(
                 self.cfg.clustering,
                 device=self.device,
                 p_min=min(self.cfg.clustering.p_min, max(1, len(embeddings) - 1)),
             )
+            stage_started = time.perf_counter()
             result = nme_sc.estimate(embeddings, clustering)
+            timings["clustering_sec"] = time.perf_counter() - stage_started
             return {
                 "num_speakers": int(result.k),
                 "num_segments": int(result.n_segments),
                 "speech_sec": speech_sec,
-                "duration_sec": float(duration),
+                "duration_sec": float(prepared.duration),
                 "device": self.device,
             }
         finally:
-            if decoded != source:
-                shutil.rmtree(decoded.parent)
+            timings["total_sec"] = prepared.decode_sec + time.perf_counter() - started
+            self.last_timings = timings
+            _LOG.info("Analysis stage timings (seconds): %s", timings)
 
-    def _ensure_decodable(self, source: Path) -> Path:
+    def _ensure_decodable(self, source: Path, directory: Path | None = None) -> Path:
         """Inspect the content and decode compressed audio or video into mono WAV."""
         if not source.is_file() or not source.stat().st_size:
             raise InvalidAudio("The audio file is empty or unavailable. Choose another recording.")
@@ -155,7 +204,10 @@ class SpeakerCounter:
                 "This format needs the server's audio decoder. Use WAV/FLAC or install "
                 "the dependencies from requirements.txt."
             )
-        directory = Path(tempfile.mkdtemp(prefix="spk_decode_"))
+        if directory is None:
+            directory = Path(tempfile.mkdtemp(prefix="spk_decode_"))
+        else:
+            directory.mkdir(mode=0o700)
         decoded = directory / "decoded.wav"
         command = [
             executable, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",

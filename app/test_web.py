@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import io
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from dataclasses import replace
+from types import TracebackType
 
 import numpy as np
 import soundfile as sf
 from starlette.testclient import TestClient
 
-from app.infer import CountResult, InvalidAudio, SpeakerCounter
-from app.main import Job, WebSettings, create_app
+from app.infer import CountResult, InvalidAudio, PreparedAudio, SpeakerCounter
+from app.main import create_app
+from app.settings import WebSettings
+from app.worker import InferenceWorker
 
 
 class StubCounter(SpeakerCounter):
@@ -24,8 +29,13 @@ class StubCounter(SpeakerCounter):
         self.paths: list[Path] = []
         self.error: Exception | None = None
 
-    def count(self, path: str | Path) -> CountResult:
-        self.paths.append(Path(path))
+    def prepare(self, path: str | Path, decode_dir: Path | None = None) -> PreparedAudio:
+        """Provide a small model-free preparation result for API tests."""
+        return PreparedAudio(Path(path), Path(path), 3.0, 0.0)
+
+    def count_prepared(self, prepared: PreparedAudio) -> CountResult:
+        """Return a deliberately fixed result, only from a test-injected counter."""
+        self.paths.append(prepared.source)
         if self.error:
             raise self.error
         return {
@@ -40,11 +50,75 @@ class BlockingCounter(StubCounter):
         self.entered = threading.Event()
         self.release = threading.Event()
 
-    def count(self, path: str | Path) -> CountResult:
+    def count_prepared(self, prepared: PreparedAudio) -> CountResult:
         self.entered.set()
         if not self.release.wait(5):
             raise RuntimeError("test counter was not released")
-        return super().count(path)
+        return super().count_prepared(prepared)
+
+
+class WorkerHarness:
+    """Run the real queue loop with explicitly test-only counters."""
+
+    def __init__(self, counter: SpeakerCounter | None, settings: WebSettings) -> None:
+        self.settings = settings
+        self.worker = InferenceWorker(settings, counter)
+        self.stop = threading.Event()
+        self.errors: list[BaseException] = []
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        try:
+            self.worker.run(self.stop)
+        except BaseException as exc:
+            self.errors.append(exc)
+
+    def start(self, wait: bool = True) -> WorkerHarness:
+        """Start model loading or wait for shared readiness."""
+        self.thread.start()
+        if wait:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.errors:
+                    raise self.errors[0]
+                if self.worker.store.readiness()["ok"]:
+                    return self
+                time.sleep(.01)
+            raise RuntimeError("Test worker did not become ready")
+        return self
+
+    def close(self) -> None:
+        """Drain a small test job and assert that the service actually stopped."""
+        self.stop.set()
+        self.thread.join(10)
+        if self.thread.is_alive():
+            raise RuntimeError("Test worker did not stop")
+
+    def __enter__(self) -> WorkerHarness:
+        return self.start()
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        self.close()
+
+
+def wait_job(client: TestClient, job_id: str) -> dict[str, object]:
+    """Wait for a real background queue result with a bounded deadline."""
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        job = client.get("/jobs/" + job_id).json()
+        if job["status"] in ("done", "error"):
+            return job
+        time.sleep(.01)
+    raise AssertionError("Job did not finish")
+
+
+def wait_removed(path: Path) -> None:
+    """Allow result persistence to precede asynchronous file cleanup."""
+    deadline = time.monotonic() + 3
+    while path.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    if path.exists():
+        raise AssertionError(f"Temporary directory still exists: {path}")
 
 
 def wav_bytes() -> bytes:
@@ -56,9 +130,18 @@ def wav_bytes() -> bytes:
 
 class WebTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.settings = WebSettings(state_dir=Path(self.directory.name), poll_sec=.01)
         self.counter = StubCounter()
-        self.app = create_app(counter=self.counter)
+        self.harness = WorkerHarness(self.counter, self.settings).start()
+        self.app = create_app(self.settings)
         self.client = TestClient(self.app)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.harness.close()
+        self.assertEqual(self.harness.errors, [])
+        self.directory.cleanup()
 
     def test_shell_and_local_assets_are_served(self) -> None:
         response = self.client.get("/")
@@ -76,17 +159,18 @@ class WebTests(unittest.TestCase):
     def test_upload_returns_result_and_removes_temporary_files(self) -> None:
         response = self.client.post("/diarize", files={"file": ("voice.wav", wav_bytes(), "audio/wav")})
         self.assertEqual(response.status_code, 202)
-        job = self.client.get("/jobs/" + response.json()["job_id"])
-        self.assertEqual(job.json()["status"], "done")
-        self.assertEqual(job.json()["result"]["num_speakers"], 2)
+        job = wait_job(self.client, response.json()["job_id"])
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["result"]["num_speakers"], 2)
         self.assertTrue(self.counter.paths)
-        self.assertFalse(self.counter.paths[0].parent.exists())
+        wait_removed(self.counter.paths[0].parent)
 
     def test_uploaded_filenames_cannot_choose_the_destination(self) -> None:
         response = self.client.post(
             "/diarize", files={"file": ("../../untrusted.wav", wav_bytes(), "audio/wav")}
         )
         self.assertEqual(response.status_code, 202)
+        wait_job(self.client, response.json()["job_id"])
         self.assertEqual(self.counter.paths[0].name, "audio.wav")
         self.assertTrue(self.counter.paths[0].parent.name.startswith("spk_upload_"))
 
@@ -99,7 +183,8 @@ class WebTests(unittest.TestCase):
             ("file", ("a.wav", wav_bytes(), "audio/wav")),
             ("file", ("b.wav", wav_bytes(), "audio/wav")),
         ]).status_code, 400)
-        self.assertFalse(self.app.state.jobs)
+        with self.app.state.store._connection() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
 
     def test_bad_multipart_is_a_clear_client_error(self) -> None:
         response = self.client.post(
@@ -109,13 +194,13 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_file_size_is_enforced_even_with_small_multipart_overhead(self) -> None:
-        client = TestClient(create_app(self.counter, WebSettings(max_upload_bytes=1024)))
+        client = TestClient(create_app(replace(self.settings, max_upload_bytes=1024)))
         response = client.post("/diarize", files={"file": ("large.wav", b"x" * 2048, "audio/wav")})
         self.assertEqual(response.status_code, 413)
         self.assertFalse(self.counter.paths)
 
     def test_chunked_upload_cannot_bypass_the_request_limit(self) -> None:
-        client = TestClient(create_app(self.counter, WebSettings(max_upload_bytes=1024)))
+        client = TestClient(create_app(replace(self.settings, max_upload_bytes=1024)))
         parts = [
             b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="large.wav"\r\n'
             b'Content-Type: audio/wav\r\n\r\n',
@@ -131,21 +216,30 @@ class WebTests(unittest.TestCase):
     def test_invalid_audio_is_a_structured_job_error(self) -> None:
         self.counter.error = InvalidAudio("No readable audio stream")
         response = self.client.post("/diarize", files={"file": ("bad.webm", b"bad", "audio/webm")})
-        job = self.client.get("/jobs/" + response.json()["job_id"]).json()
+        job = wait_job(self.client, response.json()["job_id"])
         self.assertEqual(job["status"], "error")
         self.assertEqual(job["code"], "invalid_audio")
-        self.assertFalse(self.counter.paths[0].parent.exists())
+        wait_removed(self.counter.paths[0].parent)
 
     def test_unknown_and_expired_jobs_are_not_polled_forever(self) -> None:
         self.assertEqual(self.client.get("/jobs/missing").status_code, 404)
-        self.app.state.jobs["expired"] = Job(status="done", updated_at=time.monotonic() - 7200)
-        self.app.state.jobs["active"] = Job(status="running", updated_at=0)
-        self.assertEqual(self.client.get("/jobs/expired").status_code, 404)
-        self.assertEqual(self.client.get("/jobs/active").json()["status"], "running")
+        self.harness.close()
+        store = self.app.state.store
+        store.enqueue("expired", Path("unused"))
+        store.claim()
+        store.finish("expired", error="test", code="test")
+        store.enqueue("active", Path("unused"))
+        store.claim()
+        with patch("app.jobs.time.time", return_value=time.time() + 7200):
+            self.assertEqual(self.client.get("/jobs/expired").status_code, 404)
+            self.assertEqual(self.client.get("/jobs/active").json()["status"], "running")
 
     def test_running_job_does_not_block_http_and_queue_limits_work(self) -> None:
         counter = BlockingCounter()
-        app = create_app(counter, WebSettings(max_pending_jobs=1))
+        self.harness.close()
+        settings = replace(self.settings, max_pending_jobs=1)
+        self.harness = WorkerHarness(counter, settings).start()
+        app = create_app(settings)
         client = TestClient(app)
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(
@@ -154,8 +248,7 @@ class WebTests(unittest.TestCase):
             )
             try:
                 self.assertTrue(counter.entered.wait(3))
-                with app.state.job_lock:
-                    job_id = next(iter(app.state.jobs))
+                job_id = pending.result(timeout=3).json()["job_id"]
                 self.assertEqual(client.get("/jobs/" + job_id).json()["status"], "running")
                 self.assertEqual(client.get("/healthz").status_code, 200)
                 other = client.post("/diarize", files={"file": ("second.wav", wav_bytes(), "audio/wav")})
@@ -163,7 +256,7 @@ class WebTests(unittest.TestCase):
             finally:
                 counter.release.set()
             self.assertEqual(pending.result(timeout=5).status_code, 202)
-        self.assertEqual(client.get("/jobs/" + job_id).json()["status"], "done")
+        self.assertEqual(wait_job(client, job_id)["status"], "done")
 
     def test_page_is_available_while_models_are_loading(self) -> None:
         entered = threading.Event()
@@ -175,8 +268,10 @@ class WebTests(unittest.TestCase):
                 raise RuntimeError("warmup test was not released")
             return StubCounter()
 
-        with patch("app.main._load_models", side_effect=load):
-            with TestClient(create_app()) as client:
+        self.harness.close()
+        with patch("app.worker.load_models", side_effect=load):
+            self.harness = WorkerHarness(None, self.settings).start(wait=False)
+            with TestClient(create_app(self.settings)) as client:
                 try:
                     self.assertTrue(entered.wait(3))
                     self.assertEqual(client.get("/").status_code, 200)
@@ -193,16 +288,20 @@ class WebTests(unittest.TestCase):
                 self.assertTrue(client.get("/healthz").json()["ok"])
 
     def test_missing_models_do_not_prevent_the_website_from_opening(self) -> None:
-        with patch("app.main._load_models", side_effect=RuntimeError("missing model dependency")):
-            with self.assertLogs("app.main", level="ERROR"):
-                with TestClient(create_app()) as client:
-                    for _ in range(100):
-                        if client.get("/healthz").json()["status"] == "error":
-                            break
-                        time.sleep(.01)
-                    self.assertEqual(client.get("/").status_code, 200)
-                    self.assertEqual(client.get("/healthz").json()["status"], "error")
-                    self.assertEqual(client.post("/diarize").status_code, 503)
+        self.harness.close()
+        with patch("app.worker.load_models", side_effect=RuntimeError("missing model dependency")):
+            self.harness = WorkerHarness(None, self.settings).start(wait=False)
+            with TestClient(create_app(self.settings)) as client:
+                for _ in range(100):
+                    if client.get("/healthz").json()["status"] == "error":
+                        break
+                    time.sleep(.01)
+                self.assertEqual(client.get("/").status_code, 200)
+                self.assertEqual(client.get("/healthz").json()["status"], "error")
+                self.assertEqual(client.post("/diarize").status_code, 503)
+            self.harness.close()
+            self.assertEqual(len(self.harness.errors), 1)
+            self.harness.errors.clear()
 
 
 if __name__ == "__main__":

@@ -58,6 +58,9 @@ class ClusteringConfig:
     kmeans_n_init: int = 10
     seed: int = 0
     single_speaker: SingleSpeakerConfig = field(default_factory=SingleSpeakerConfig)
+    # Execution controls: the default retains the original one-matrix eigensolver.
+    eigen_batch_size: int = 1
+    eigen_batch_memory_mb: int = 256
 
 
 @dataclass
@@ -178,6 +181,8 @@ def _validate(cfg: Config) -> None:
         raise ValueError("clustering.k_max must be >= 1")
     if cfg.clustering.p_min < 1:
         raise ValueError("clustering.p_min must be >= 1")
+    if cfg.clustering.eigen_batch_size < 1 or cfg.clustering.eigen_batch_memory_mb < 1:
+        raise ValueError("clustering eigen batch size and memory limit must be >= 1")
     if cfg.vad.source not in ("oracle", "pyannote"):
         raise ValueError(f"vad.source must be oracle|pyannote, got {cfg.vad.source!r}")
 

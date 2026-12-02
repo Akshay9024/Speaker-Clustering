@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-import shutil
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -14,8 +14,9 @@ import uvicorn
 from playwright.sync_api import Route, expect, sync_playwright
 
 from app.main import create_app
-from app.infer import CountResult, SpeakerCounter
-from app.test_web import StubCounter, wav_bytes
+from app.infer import PreparedAudio, SpeakerCounter
+from app.settings import WebSettings
+from app.test_web import StubCounter, WorkerHarness, wav_bytes
 
 
 class BrowserCounter(StubCounter):
@@ -25,25 +26,23 @@ class BrowserCounter(StubCounter):
         super().__init__()
         self.decoder = SpeakerCounter(device="cpu")
 
-    def count(self, path: str | Path) -> CountResult:
-        source = Path(path)
-        decoded = self.decoder._ensure_decodable(source)
-        try:
-            return super().count(path)
-        finally:
-            if decoded != source:
-                shutil.rmtree(decoded.parent)
+    def prepare(self, path: str | Path, decode_dir: Path | None = None) -> PreparedAudio:
+        """Decode real browser media before returning the test-only speaker count."""
+        return self.decoder.prepare(path, decode_dir)
 
 
 class BrowserChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.counter = BrowserCounter()
+        cls.directory = tempfile.TemporaryDirectory()
+        settings = WebSettings(state_dir=Path(cls.directory.name))
+        cls.harness = WorkerHarness(cls.counter, settings).start()
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         cls.url = f"http://127.0.0.1:{sock.getsockname()[1]}"
         cls.server = uvicorn.Server(uvicorn.Config(
-            create_app(cls.counter), log_level="warning", lifespan="on"
+            create_app(settings), log_level="warning", lifespan="on"
         ))
         cls.server_thread = threading.Thread(
             target=cls.server.run, kwargs={"sockets": [sock]}, daemon=True
@@ -69,6 +68,8 @@ class BrowserChecks(unittest.TestCase):
         cls.playwright.stop()
         cls.server.should_exit = True
         cls.server_thread.join(timeout=5)
+        cls.harness.close()
+        cls.directory.cleanup()
 
     def setUp(self) -> None:
         self.context = self.browser.new_context(
@@ -278,6 +279,10 @@ class BrowserChecks(unittest.TestCase):
 
     def test_status_response_body_failures_retry_without_another_upload(self) -> None:
         self.pause_clock()
+        # Keep response-failure checks independent of queue scheduling and the paused clock.
+        self.page.route("**/jobs/*", lambda route: route.fulfill(json={
+            "status": "done", "result": {"num_speakers": 2, "speech_sec": 2, "duration_sec": 3},
+        }))
         self.page.add_init_script("""
           const originalFetch = window.fetch;
           window.statusRequests = 0;
