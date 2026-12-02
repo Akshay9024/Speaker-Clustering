@@ -6,6 +6,7 @@ import argparse
 import configparser
 import fcntl
 import importlib.util
+import io
 import json
 import os
 import sqlite3
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -173,6 +175,74 @@ class ServiceSetupTests(unittest.TestCase):
             with self.assertRaises(setup.SetupError):
                 setup.validate_policy(self.deployment.policy)
 
+    def test_public_access_omits_visitor_policy_and_keeps_application_and_agent_config(self) -> None:
+        public = replace(self.deployment, public_access=True)
+        units = setup.render_units(public, self.templates)
+        self.assertEqual(units[setup.UNITS[0]], self.units[setup.UNITS[0]])
+        tunnel = units[setup.UNITS[1]]
+        self.assertIn("Description=Speaker Counter public ngrok tunnel", tunnel)
+        self.assertNotIn("--traffic-policy-file", tunnel)
+        self.assertNotIn(str(public.policy), tunnel)
+        self.assertIn("--config " + setup.unit_quote(str(public.ngrok_config), command=True), tunnel)
+        self.assertIn("Restart=always", tunnel)
+        self.assertIn("WantedBy=default.target", tunnel)
+        self.assertNotIn("test-only-authtoken", tunnel)
+        self.assertFalse(self.deployment.public_access)
+
+    def test_switching_public_access_requires_replace_and_preserves_credentials_and_settings(self) -> None:
+        token = "hf_test_only_public_access"
+        values = setup.initial_environment(self.deployment, {"HF_TOKEN": token}, True)
+        setup.write_files(self.deployment, self.units, values, True, False, token=token)
+        environment = self.deployment.environment_file.read_bytes()
+        token_file = self.deployment.token_file.read_bytes()
+        policy = self.deployment.policy.read_bytes()
+        ngrok_config = self.deployment.ngrok_config.read_bytes()
+        public = replace(self.deployment, public_access=True)
+        units = setup.render_units(public, self.templates)
+        with self.assertRaises(setup.SetupError):
+            setup.write_files(public, units, values, False, False)
+        setup.write_files(public, units, values, False, True)
+        self.assertNotIn("--traffic-policy-file", (public.unit_dir / setup.UNITS[1]).read_text())
+        self.assertEqual(public.environment_file.read_bytes(), environment)
+        self.assertEqual(public.token_file.read_bytes(), token_file)
+        self.assertEqual(public.policy.read_bytes(), policy)
+        self.assertEqual(public.ngrok_config.read_bytes(), ngrok_config)
+        setup.write_files(self.deployment, self.units, values, False, True)
+        self.assertEqual((self.deployment.unit_dir / setup.UNITS[1]).read_text(), self.units[setup.UNITS[1]])
+
+    def test_cli_check_and_install_apply_the_explicit_public_access_option(self) -> None:
+        templates = self.project / "deploy/systemd"
+        templates.mkdir(parents=True)
+        for name in setup.UNITS:
+            (templates / name).write_text((self.templates / name).read_text())
+        for public_access in (False, True):
+            for action in ("--check", "--install"):
+                with self.subTest(public_access=public_access, action=action):
+                    arguments = ["install_services.py", action, "--state-dir", str(self.deployment.state), "--replace"]
+                    if public_access:
+                        arguments.append("--public-access")
+                    output = io.StringIO()
+                    with patch.object(sys, "argv", arguments), \
+                         patch.object(setup, "__file__", str(self.project / "deploy/install_services.py")), \
+                         patch.object(Path, "home", return_value=self.home), \
+                         patch.object(sys, "prefix", str(self.prefix)), \
+                         patch.object(sys, "executable", str(self.deployment.python)), \
+                         patch.object(setup, "preflight") as preflight, \
+                         patch.object(setup, "write_files", wraps=setup.write_files) as write_files, \
+                         patch.object(setup, "command_result", return_value=subprocess.CompletedProcess([], 0, "", "")) as command, \
+                         redirect_stdout(output):
+                        setup.main()
+                    self.assertEqual(preflight.call_args.args[0].public_access, public_access)
+                    self.assertIn("Tunnel access: " + ("public" if public_access else "authenticated"), output.getvalue())
+                    if action == "--check":
+                        write_files.assert_not_called()
+                        command.assert_not_called()
+                    else:
+                        write_files.assert_called_once()
+                        command.assert_called_once_with(["systemctl", "--user", "daemon-reload"])
+                        tunnel = (self.deployment.unit_dir / setup.UNITS[1]).read_text()
+                        self.assertEqual("--traffic-policy-file" in tunnel, not public_access)
+
     def test_install_writes_private_settings_and_never_changes_ngrok_credentials(self) -> None:
         policy = self.deployment.policy.read_bytes()
         config = self.deployment.ngrok_config.read_bytes()
@@ -276,13 +346,18 @@ class ServiceSetupTests(unittest.TestCase):
             return subprocess.CompletedProcess(arguments, 0, output, "")
 
         fake_settings = SimpleNamespace(WebSettings=SimpleNamespace(from_env=lambda: SimpleNamespace(state_dir=self.root / "old")))
-        with patch.object(sys, "platform", "linux"), patch.object(sys, "prefix", str(self.prefix)), \
-             patch.object(setup, "filesystem_type", return_value="ext4"), \
-             patch.object(setup, "command_result", side_effect=run), \
-             patch.object(setup.shutil, "which", return_value="/usr/bin/tool"), \
-             patch.object(setup.socket, "create_connection", side_effect=ConnectionRefusedError), \
-             patch.dict(sys.modules, {"app.settings": fake_settings}):
-            setup.preflight(self.deployment, self.units, self.values)
+        for public_access in (False, True):
+            deployment = replace(self.deployment, public_access=public_access)
+            with self.subTest(public_access=public_access), \
+                 patch.object(sys, "platform", "linux"), patch.object(sys, "prefix", str(self.prefix)), \
+                 patch.object(setup, "filesystem_type", return_value="ext4"), \
+                 patch.object(setup, "command_result", side_effect=run), \
+                 patch.object(setup, "validate_policy", wraps=setup.validate_policy) as validate_policy, \
+                 patch.object(setup.shutil, "which", return_value="/usr/bin/tool"), \
+                 patch.object(setup.socket, "create_connection", side_effect=ConnectionRefusedError), \
+                 patch.dict(sys.modules, {"app.settings": fake_settings}):
+                setup.preflight(deployment, setup.render_units(deployment, self.templates), self.values)
+                self.assertEqual(validate_policy.call_count, 0 if public_access else 1)
         self.assertTrue(any(command[:3] == ["systemd-analyze", "--user", "verify"] for command in commands))
         self.assertFalse(any(word in command for command in commands for word in ("start", "enable", "stop", "daemon-reload")))
         self.assertFalse(self.deployment.environment_file.exists())

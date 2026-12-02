@@ -38,7 +38,7 @@ class SetupError(RuntimeError):
 
 @dataclass(frozen=True)
 class Deployment:
-    """Resolved paths for the current user and the active speaker environment."""
+    """Resolved paths and visitor access for the current speaker deployment."""
 
     project: Path
     home: Path
@@ -47,6 +47,7 @@ class Deployment:
     ngrok: Path
     state: Path
     workers: int = 3
+    public_access: bool = False
 
     @property
     def config_dir(self) -> Path:
@@ -203,16 +204,19 @@ def render_units(deployment: Deployment, template_dir: Path) -> dict[str, str]:
     tokens = {
         "PROJECT": str(deployment.project), "PYTHON": str(deployment.python),
         "NGROK": str(deployment.ngrok), "NGROK_CONFIG": str(deployment.ngrok_config),
-        "POLICY": str(deployment.policy), "ENVIRONMENT_FILE": str(deployment.environment_file),
+        "ENVIRONMENT_FILE": str(deployment.environment_file),
         "CONDA_PREFIX_ENV": "CONDA_PREFIX=" + str(deployment.prefix),
         "PATH_ENV": "PATH=" + str(deployment.prefix / "bin") + ":" + SYSTEM_PATH,
     }
     rendered: dict[str, str] = {}
     for name in UNITS:
         content = (template_dir / name).read_text()
+        content = content.replace("@@TUNNEL_ACCESS@@", "public" if deployment.public_access else "authenticated")
+        policy_arguments = "" if deployment.public_access else " --traffic-policy-file " + unit_quote(str(deployment.policy), command=True)
+        content = content.replace("@@TRAFFIC_POLICY_ARGS@@", policy_arguments)
         for key, value in tokens.items():
             encoded = unit_path(value) if key in {"PROJECT", "ENVIRONMENT_FILE"} else unit_quote(
-                value, command=key in {"PYTHON", "NGROK", "NGROK_CONFIG", "POLICY"}
+                value, command=key in {"PYTHON", "NGROK", "NGROK_CONFIG"}
             )
             content = content.replace("@@" + key + "@@", encoded)
         if re.search(r"@@[A-Z_]+@@", content):
@@ -397,7 +401,8 @@ def preflight(deployment: Deployment, units: Mapping[str, str], values: Mapping[
     kind = filesystem_type(deployment.state)
     if kind not in LOCAL_FILESYSTEMS:
         raise SetupError(f"Choose a persistent local --state-dir; detected filesystem: {kind}")
-    validate_policy(deployment.policy)
+    if not deployment.public_access:
+        validate_policy(deployment.policy)
     if not deployment.ngrok_config.is_file():
         raise SetupError("The existing ngrok configuration is missing")
     if command_result([str(deployment.ngrok), "config", "check", "--config", str(deployment.ngrok_config)]).returncode:
@@ -448,6 +453,7 @@ def main() -> None:
     action.add_argument("--install", action="store_true")
     parser.add_argument("--workers", type=positive, default=3)
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--public-access", action="store_true", help="Allow visitors without a username/password; omit the visitor authentication policy")
     credentials = parser.add_mutually_exclusive_group()
     credentials.add_argument("--capture-hf-token", action="store_true")
     credentials.add_argument("--hf-env-file", type=Path, help="Read an existing HF_TOKEN assignment without sourcing or modifying the file")
@@ -463,7 +469,10 @@ def main() -> None:
         state = Path(existing.get("SPK_STATE_DIR", str(args.state_dir or Path("/var/tmp") / f"speaker-counter-{os.getuid()}-{checkout}"))).expanduser().resolve()
         if args.state_dir is not None and existing and args.state_dir.expanduser().resolve() != state:
             raise SetupError("Existing service environment selects another state directory; it was preserved")
-        deployment = Deployment(project, home, prefix, Path(sys.executable), prefix / "bin/ngrok", state, args.workers)
+        deployment = Deployment(
+            project, home, prefix, Path(sys.executable), prefix / "bin/ngrok", state,
+            args.workers, public_access=args.public_access,
+        )
         source = dict(os.environ)
         if args.hf_env_file is not None:
             credential_file = args.hf_env_file.expanduser()
@@ -482,6 +491,7 @@ def main() -> None:
         check_unit_conflicts(deployment, units, args.replace)
         print(f"Project: {project}\nSpeaker Python: {deployment.python}\nPersistent state: {state}")
         print(f"Web workers: {values.get('SPK_WEB_WORKERS', '3')}; upload limit: {values.get('SPK_MAX_UPLOAD_MB', '450')} MiB; clustering batch: 1")
+        print("Tunnel access:", "public (no visitor username/password)" if deployment.public_access else "authenticated (visitor username/password required)")
         print("HF_TOKEN in current shell:", "yes (capture is optional and explicit)" if os.environ.get("HF_TOKEN") else "no")
         if args.hf_env_file is not None:
             print("Hugging Face credential source: supplied environment file (contents hidden; original file unchanged)")

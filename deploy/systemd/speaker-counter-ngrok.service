@@ -1,6 +1,6 @@
 # Managed by Speaker Counter deployment; render with deploy/install_services.py.
 [Unit]
-Description=Speaker Counter authenticated ngrok tunnel
+Description=Speaker Counter @@TUNNEL_ACCESS@@ ngrok tunnel
 Wants=speaker-counter.service
 After=speaker-counter.service
 StartLimitIntervalSec=0
@@ -12,7 +12,7 @@ Environment="CONDA_DEFAULT_ENV=speaker"
 Environment=@@CONDA_PREFIX_ENV@@
 Environment=@@PATH_ENV@@
 UnsetEnvironment=HF_TOKEN NGROK_AUTHTOKEN
-ExecStart=@@NGROK@@ http http://127.0.0.1:8000 --config @@NGROK_CONFIG@@ --traffic-policy-file @@POLICY@@
+ExecStart=@@NGROK@@ http http://127.0.0.1:8000 --config @@NGROK_CONFIG@@@@TRAFFIC_POLICY_ARGS@@
 Restart=always
 RestartSec=10
 KillMode=control-group
